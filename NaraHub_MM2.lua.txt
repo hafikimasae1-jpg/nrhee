@@ -1,0 +1,2199 @@
+--[[
+    NARA HUB | MURDER MYSTERY 2
+    Architecture: Modular Client Luau Script (UI + State + Logic + Cleanup)
+    Theme: Premium Dark | Neon Purple | Cyan Highlights | Glass & Glow Styling
+    Platform Support: PC, Android, iOS
+]]
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ============================================================================
+-- STATE & REGISTRY MANAGEMENT (ANTI-DUPLICATE & CLEANUP)
+-- ============================================================================
+local NaraHub = {}
+NaraHub.State = {
+    Loaded = false,
+    Minimized = false,
+    Maximized = false,
+    ActiveTab = "MAIN",
+    CoinSpeed = 20, -- 1 to 40
+    SelectedPlayerName = nil,
+
+    -- Tab 1: MAIN
+    AutoGunBusy = false,
+    AutoCoinEnabled = false,
+    AntiFlingEnabled = false,
+
+    -- Tab 2: CHARACTER
+    WalkSpeedEnabled = false,
+    InfinityJumpEnabled = false,
+    NoclipEnabled = false,
+    InvisibleEnabled = false,
+
+    -- Tab 3: ESP
+    RoleESPEnabled = false,
+    RoleESP2DEnabled = false,
+    RoleESPTracerEnabled = false,
+
+    -- Tab 4: KILL / SHOOT
+    LockHeadAutoShootEnabled = false,
+}
+
+NaraHub.Connections = {}
+NaraHub.ESPObjects = {}
+NaraHub.SavedCFrame = nil
+NaraHub.SavedSize = UDim2.fromOffset(640, 420)
+NaraHub.SavedPosition = UDim2.new(0.5, -320, 0.5, -210)
+NaraHub.MinSize = Vector2.new(440, 300)
+NaraHub.MaxSize = Vector2.new(920, 660)
+
+NaraHub.UI = {
+    ScreenGui = nil,
+    LoadingFrame = nil,
+    MainFrame = nil,
+    FloatingButton = nil,
+    ConfirmDialog = nil,
+    ContentContainer = nil,
+    MobileShootButton = nil,
+    TabButtons = {},
+    TabPages = {},
+    DropdownList = nil,
+    DropdownButton = nil,
+}
+
+local function TrackConnection(name, conn)
+    if not conn then return nil end
+    if NaraHub.Connections[name] then
+        pcall(function()
+            NaraHub.Connections[name]:Disconnect()
+        end)
+        NaraHub.Connections[name] = nil
+    end
+    NaraHub.Connections[name] = conn
+    return conn
+end
+
+local function TrackAnonConnection(conn)
+    if not conn then return nil end
+    table.insert(NaraHub.Connections, conn)
+    return conn
+end
+
+local function ClearAllConnections()
+    for key, conn in pairs(NaraHub.Connections) do
+        if typeof(conn) == "RBXScriptConnection" then
+            pcall(function()
+                conn:Disconnect()
+            end)
+        end
+        NaraHub.Connections[key] = nil
+    end
+end
+
+local function ClearAllESP()
+    for playerUserId, entry in pairs(NaraHub.ESPObjects) do
+        if type(entry) == "table" then
+            for _, obj in ipairs(entry) do
+                if typeof(obj) == "Instance" then
+                    pcall(function() obj:Destroy() end)
+                elseif type(obj) == "table" and obj.Remove then
+                    pcall(function() obj:Remove() end)
+                end
+            end
+        end
+        NaraHub.ESPObjects[playerUserId] = nil
+    end
+end
+
+local function GetParentGuiContainer()
+    local playerGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if playerGui then
+        return playerGui
+    end
+    local ok, coreGui = pcall(function()
+        return game:GetService("CoreGui")
+    end)
+    if ok and coreGui then
+        return coreGui
+    end
+    return nil
+end
+
+local function DestroyExistingHub()
+    local container = GetParentGuiContainer()
+    if container then
+        local existing = container:FindFirstChild("NaraHub_MM2_Gui")
+        if existing then
+            pcall(function() existing:Destroy() end)
+        end
+    end
+    if NaraHub.UI.MobileShootButton and typeof(NaraHub.UI.MobileShootButton) == "Instance" then
+        pcall(function() NaraHub.UI.MobileShootButton:Destroy() end)
+        NaraHub.UI.MobileShootButton = nil
+    end
+    ClearAllESP()
+end
+
+function NaraHub.CleanupAll()
+    NaraHub.State.AutoCoinEnabled = false
+    NaraHub.State.AntiFlingEnabled = false
+    NaraHub.State.WalkSpeedEnabled = false
+    NaraHub.State.InfinityJumpEnabled = false
+    NaraHub.State.NoclipEnabled = false
+    NaraHub.State.InvisibleEnabled = false
+    NaraHub.State.RoleESPEnabled = false
+    NaraHub.State.RoleESP2DEnabled = false
+    NaraHub.State.RoleESPTracerEnabled = false
+    NaraHub.State.LockHeadAutoShootEnabled = false
+
+    ClearAllConnections()
+    DestroyExistingHub()
+    NaraHub.UI.ScreenGui = nil
+    NaraHub.UI.LoadingFrame = nil
+    NaraHub.UI.MainFrame = nil
+    NaraHub.UI.FloatingButton = nil
+    NaraHub.UI.ConfirmDialog = nil
+    NaraHub.UI.ContentContainer = nil
+    NaraHub.UI.TabButtons = {}
+    NaraHub.UI.TabPages = {}
+    NaraHub.UI.DropdownList = nil
+    NaraHub.UI.DropdownButton = nil
+end
+
+-- ============================================================================
+-- HELPER UTILITIES (CHARACTER, ROLES, TWEENS, NOTIFICATIONS)
+-- ============================================================================
+local Theme = {
+    Background = Color3.fromRGB(10, 10, 15),
+    Panel = Color3.fromRGB(17, 16, 26),
+    Card = Color3.fromRGB(24, 22, 38),
+    CardHover = Color3.fromRGB(32, 29, 52),
+    PurpleDark = Color3.fromRGB(76, 29, 149),
+    PurpleNeon = Color3.fromRGB(168, 85, 247),
+    PurpleBright = Color3.fromRGB(192, 132, 252),
+    Cyan = Color3.fromRGB(34, 211, 238),
+    TextPrimary = Color3.fromRGB(248, 250, 252),
+    TextSecondary = Color3.fromRGB(161, 161, 185),
+    Stroke = Color3.fromRGB(139, 92, 246),
+    Success = Color3.fromRGB(52, 211, 153),
+    Danger = Color3.fromRGB(248, 113, 113),
+    RoleMurderer = Color3.fromRGB(239, 68, 68),
+    RoleSheriff = Color3.fromRGB(59, 130, 246),
+    RoleInnocent = Color3.fromRGB(34, 197, 94),
+}
+
+local function Tween(instance, info, props)
+    if not instance or typeof(instance) ~= "Instance" then return nil end
+    local tween = TweenService:Create(instance, info, props)
+    tween:Play()
+    return tween
+end
+
+local function AddCorner(parent, radius)
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, radius or 10)
+    corner.Parent = parent
+    return corner
+end
+
+local function AddStroke(parent, color, thickness, transparency)
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = color or Theme.Stroke
+    stroke.Thickness = thickness or 1.2
+    stroke.Transparency = transparency or 0.25
+    stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    stroke.Parent = parent
+    return stroke
+end
+
+local function AddGradient(parent, colorA, colorB, rotation)
+    local grad = Instance.new("UIGradient")
+    grad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, colorA),
+        ColorSequenceKeypoint.new(1, colorB),
+    })
+    grad.Rotation = rotation or 45
+    grad.Parent = parent
+    return grad
+end
+
+local function GetCharacterParts(player)
+    local char = player and player.Character
+    if not char then return nil, nil, nil end
+    local humanoid = char:FindFirstChildOfClass("Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    local head = char:FindFirstChild("Head")
+    return char, humanoid, root, head
+end
+
+local function GetPlayerRole(player)
+    if not player then return "Innocent" end
+
+    local function checkContainer(container)
+        if not container then return nil end
+        for _, item in ipairs(container:GetChildren()) do
+            local nameLower = string.lower(item.Name)
+            if nameLower == "knife" or string.find(nameLower, "murder", 1, true) then
+                return "Murderer"
+            elseif nameLower == "gun" or nameLower == "revolver" or string.find(nameLower, "sheriff", 1, true) then
+                return "Sheriff"
+            end
+        end
+        return nil
+    end
+
+    local charRole = checkContainer(player.Character)
+    if charRole then return charRole end
+
+    local backpack = player:FindFirstChildOfClass("Backpack")
+    local packRole = checkContainer(backpack)
+    if packRole then return packRole end
+
+    local roleAttr = player:GetAttribute("Role")
+    if type(roleAttr) == "string" then
+        local rLower = string.lower(roleAttr)
+        if rLower == "murderer" or rLower == "murder" then return "Murderer" end
+        if rLower == "sheriff" then return "Sheriff" end
+    end
+
+    return "Innocent"
+end
+
+local function GetRoleColor(role)
+    if role == "Murderer" then
+        return Theme.RoleMurderer
+    elseif role == "Sheriff" then
+        return Theme.RoleSheriff
+    end
+    return Theme.RoleInnocent
+end
+
+local function FindMurdererPlayer()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and GetPlayerRole(plr) == "Murderer" then
+            return plr
+        end
+    end
+    return nil
+end
+
+local function FindSheriffPlayer()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and GetPlayerRole(plr) == "Sheriff" then
+            return plr
+        end
+    end
+    return nil
+end
+
+local function Notify(title, message, color)
+    local gui = NaraHub.UI.ScreenGui
+    if not gui or not gui.Parent then return end
+
+    local toast = Instance.new("Frame")
+    toast.Name = "NotificationToast"
+    toast.Size = UDim2.fromOffset(310, 62)
+    toast.Position = UDim2.new(1, 20, 1, -84)
+    toast.BackgroundColor3 = Theme.Panel
+    toast.BackgroundTransparency = 0.08
+    toast.BorderSizePixel = 0
+    toast.ZIndex = 90
+    toast.Parent = gui
+
+    AddCorner(toast, 10)
+    AddStroke(toast, color or Theme.Cyan, 1.4, 0.15)
+
+    local accent = Instance.new("Frame")
+    accent.Size = UDim2.new(0, 4, 1, -12)
+    accent.Position = UDim2.fromOffset(6, 6)
+    accent.BackgroundColor3 = color or Theme.Cyan
+    accent.BorderSizePixel = 0
+    accent.ZIndex = 91
+    accent.Parent = toast
+    AddCorner(accent, 2)
+
+    local tLabel = Instance.new("TextLabel")
+    tLabel.Size = UDim2.new(1, -24, 0, 22)
+    tLabel.Position = UDim2.fromOffset(18, 6)
+    tLabel.BackgroundTransparency = 1
+    tLabel.Font = Enum.Font.GothamBold
+    tLabel.TextSize = 13
+    tLabel.TextXAlignment = Enum.TextXAlignment.Left
+    tLabel.TextColor3 = color or Theme.Cyan
+    tLabel.Text = tostring(title)
+    tLabel.ZIndex = 91
+    tLabel.Parent = toast
+
+    local mLabel = Instance.new("TextLabel")
+    mLabel.Size = UDim2.new(1, -24, 0, 26)
+    mLabel.Position = UDim2.fromOffset(18, 28)
+    mLabel.BackgroundTransparency = 1
+    mLabel.Font = Enum.Font.Gotham
+    mLabel.TextSize = 11
+    mLabel.TextXAlignment = Enum.TextXAlignment.Left
+    mLabel.TextWrapped = true
+    mLabel.TextColor3 = Theme.TextSecondary
+    mLabel.Text = tostring(message)
+    mLabel.ZIndex = 91
+    mLabel.Parent = toast
+
+    Tween(toast, TweenInfo.new(0.28, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+        Position = UDim2.new(1, -326, 1, -84)
+    })
+
+    task.delay(3.0, function()
+        if toast and toast.Parent then
+            local outTween = Tween(toast, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+                Position = UDim2.new(1, 20, 1, -84),
+                BackgroundTransparency = 1
+            })
+            if outTween then
+                outTween.Completed:Wait()
+            end
+            pcall(function() toast:Destroy() end)
+        end
+    end)
+end
+
+-- ============================================================================
+-- GAMEPLAY FEATURES — TAB 1: MAIN
+-- ============================================================================
+local function FindDroppedGunPart()
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and string.lower(obj.Name) == "gunrop" or (obj:IsA("Tool") and string.lower(obj.Name) == "gun") then
+            if obj:IsA("Tool") then
+                local handle = obj:FindFirstChild("Handle")
+                if handle and handle:IsA("BasePart") then
+                    return handle
+                end
+            elseif obj:IsA("BasePart") then
+                return obj
+            end
+        end
+    end
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and (string.lower(obj.Name) == "gunhandle" or string.find(string.lower(obj.Name), "gun", 1, true)) then
+            if not obj:FindFirstAncestorOfClass("Model") or not Players:GetPlayerFromCharacter(obj:FindFirstAncestorOfClass("Model")) then
+                return obj
+            end
+        end
+    end
+    return nil
+end
+
+function NaraHub.AutoGunCollection()
+    if NaraHub.State.AutoGunBusy then
+        Notify("Auto Gun Collection", "กำลังทำงานอยู่แล้ว กรุณารอสักครู่", Theme.PurpleBright)
+        return
+    end
+    local char, humanoid, root = GetCharacterParts(LocalPlayer)
+    if not char or not humanoid or not root then
+        Notify("Auto Gun Collection", "ไม่พบตัวละครของคุณ", Theme.Danger)
+        return
+    end
+
+    local gunPart = FindDroppedGunPart()
+    if not gunPart then
+        Notify("Auto Gun Collection", "ไม่พบปืนที่ตกอยู่ในแมพขณะนี้", Theme.Cyan)
+        return
+    end
+
+    NaraHub.State.AutoGunBusy = true
+    NaraHub.SavedCFrame = root.CFrame
+
+    task.spawn(function()
+        local ok, err = pcall(function()
+            local _, _, curRoot = GetCharacterParts(LocalPlayer)
+            if curRoot and gunPart and gunPart.Parent then
+                curRoot.CFrame = gunPart.CFrame + Vector3.new(0, 2, 0)
+            end
+            task.wait(0.22)
+            local _, _, returnRoot = GetCharacterParts(LocalPlayer)
+            if returnRoot and NaraHub.SavedCFrame then
+                returnRoot.CFrame = NaraHub.SavedCFrame
+            end
+        end)
+        NaraHub.State.AutoGunBusy = false
+        if ok then
+            Notify("Auto Gun Collection", "เก็บปืนและกลับตำแหน่งเดิมเรียบร้อย", Theme.Success)
+        else
+            Notify("Auto Gun Collection", "เกิดข้อผิดพลาด: " .. tostring(err), Theme.Danger)
+        end
+    end)
+end
+
+function NaraHub.KickMurderer()
+    local target = FindMurdererPlayer()
+    if not target then
+        Notify("ดีดฆาตกร", "ไม่พบผู้เล่นที่เป็น Murderer ในรอบนี้", Theme.Cyan)
+        return
+    end
+    -- Client-side security boundary: Roblox prevents a client script from kicking another player on the server.
+    Notify(
+        "ดีดฆาตกร (" .. target.Name .. ")",
+        "ระบบความปลอดภัยของ Roblox ไม่อนุญาตให้ Client ดีดผู้เล่นอื่นโดยตรง (ต้องอาศัย Server Authority)",
+        Theme.PurpleBright
+    )
+end
+
+function NaraHub.KickSheriff()
+    local target = FindSheriffPlayer()
+    if not target then
+        Notify("ดีดนายอำเภอ", "ไม่พบผู้เล่นที่เป็น Sheriff ในรอบนี้", Theme.Cyan)
+        return
+    end
+    Notify(
+        "ดีดนายอำเภอ (" .. target.Name .. ")",
+        "ระบบความปลอดภัยของ Roblox ไม่อนุญาตให้ Client ดีดผู้เล่นอื่นโดยตรง (ต้องอาศัย Server Authority)",
+        Theme.PurpleBright
+    )
+end
+
+local function FindNearestCoin()
+    local _, _, root = GetCharacterParts(LocalPlayer)
+    if not root then return nil end
+
+    local bestCoin = nil
+    local bestDist = math.huge
+
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and string.find(string.lower(obj.Name), "coin", 1, true) then
+            local dist = (obj.Position - root.Position).Magnitude
+            if dist < bestDist then
+                bestDist = dist
+                bestCoin = obj
+            end
+        end
+    end
+    return bestCoin
+end
+
+function NaraHub.SetAutoCoin(enabled)
+    NaraHub.State.AutoCoinEnabled = enabled
+    if enabled then
+        Notify("Auto Coin Collection", "เปิดใช้งานเก็บเหรียญอัตโนมัติ (Speed: " .. tostring(NaraHub.State.CoinSpeed) .. ")", Theme.Success)
+        TrackConnection("AutoCoinLoop", RunService.Heartbeat:Connect(function(dt)
+            if not NaraHub.State.AutoCoinEnabled then return end
+            local _, _, root = GetCharacterParts(LocalPlayer)
+            if not root then return end
+            local coin = FindNearestCoin()
+            if coin and coin.Parent then
+                local speed = math.clamp(NaraHub.State.CoinSpeed, 1, 40) * 2.2
+                local targetPos = coin.Position
+                local delta = targetPos - root.Position
+                local dist = delta.Magnitude
+                if dist > 0.5 then
+                    local step = math.min(dist, speed * dt)
+                    root.CFrame = CFrame.new(root.Position + delta.Unit * step)
+                end
+            end
+        end))
+    else
+        if NaraHub.Connections["AutoCoinLoop"] then
+            NaraHub.Connections["AutoCoinLoop"]:Disconnect()
+            NaraHub.Connections["AutoCoinLoop"] = nil
+        end
+        Notify("Auto Coin Collection", "ปิดใช้งานเก็บเหรียญอัตโนมัติ", Theme.TextSecondary)
+    end
+end
+
+function NaraHub.SetAntiFling(enabled)
+    NaraHub.State.AntiFlingEnabled = enabled
+    if enabled then
+        Notify("Anti-Fling", "เปิดใช้งานระบบป้องกันการกระเด็น (Anti-Fling)", Theme.Success)
+        TrackConnection("AntiFlingLoop", RunService.Stepped:Connect(function()
+            if not NaraHub.State.AntiFlingEnabled then return end
+            local char, _, root = GetCharacterParts(LocalPlayer)
+            if root then
+                if root.AssemblyLinearVelocity.Magnitude > 110 then
+                    root.AssemblyLinearVelocity = Vector3.zero
+                end
+                if root.AssemblyAngularVelocity.Magnitude > 110 then
+                    root.AssemblyAngularVelocity = Vector3.zero
+                end
+            end
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if plr ~= LocalPlayer and plr.Character then
+                    for _, part in ipairs(plr.Character:GetDescendants()) do
+                        if part:IsA("BasePart") then
+                            part.CanCollide = false
+                        end
+                    end
+                end
+            end
+        end))
+    else
+        if NaraHub.Connections["AntiFlingLoop"] then
+            NaraHub.Connections["AntiFlingLoop"]:Disconnect()
+            NaraHub.Connections["AntiFlingLoop"] = nil
+        end
+        Notify("Anti-Fling", "ปิดใช้งาน Anti-Fling", Theme.TextSecondary)
+    end
+end
+
+-- ============================================================================
+-- GAMEPLAY FEATURES — TAB 2: CHARACTER
+-- ============================================================================
+local function ApplyCharacterStates()
+    local char, humanoid, root = GetCharacterParts(LocalPlayer)
+    if not char or not humanoid then return end
+
+    if NaraHub.State.WalkSpeedEnabled then
+        humanoid.WalkSpeed = 24
+    elseif humanoid.WalkSpeed == 24 then
+        humanoid.WalkSpeed = 16
+    end
+
+    if NaraHub.State.InvisibleEnabled then
+        for _, obj in ipairs(char:GetDescendants()) do
+            if obj:IsA("BasePart") and obj.Name ~= "HumanoidRootPart" then
+                obj.LocalTransparencyModifier = 1
+            elseif obj:IsA("Decal") then
+                obj.Transparency = 1
+            end
+        end
+    else
+        for _, obj in ipairs(char:GetDescendants()) do
+            if obj:IsA("BasePart") and obj.Name ~= "HumanoidRootPart" then
+                obj.LocalTransparencyModifier = 0
+            elseif obj:IsA("Decal") then
+                obj.Transparency = 0
+            end
+        end
+    end
+end
+
+function NaraHub.SetWalkSpeed24(enabled)
+    NaraHub.State.WalkSpeedEnabled = enabled
+    ApplyCharacterStates()
+    if enabled then
+        TrackConnection("WalkSpeedGuard", RunService.Heartbeat:Connect(function()
+            if not NaraHub.State.WalkSpeedEnabled then return end
+            local _, humanoid = GetCharacterParts(LocalPlayer)
+            if humanoid and humanoid.WalkSpeed ~= 24 then
+                humanoid.WalkSpeed = 24
+            end
+        end))
+        Notify("WalkSpeed 24", "ตั้งค่าความเร็วเดินเป็น 24 แล้ว", Theme.Success)
+    else
+        if NaraHub.Connections["WalkSpeedGuard"] then
+            NaraHub.Connections["WalkSpeedGuard"]:Disconnect()
+            NaraHub.Connections["WalkSpeedGuard"] = nil
+        end
+        ApplyCharacterStates()
+        Notify("WalkSpeed 24", "คืนค่าความเร็วเดินปกติ", Theme.TextSecondary)
+    end
+end
+
+function NaraHub.SetInfinityJump(enabled)
+    NaraHub.State.InfinityJumpEnabled = enabled
+    if enabled then
+        TrackConnection("InfinityJumpConn", UserInputService.JumpRequest:Connect(function()
+            if not NaraHub.State.InfinityJumpEnabled then return end
+            local _, humanoid = GetCharacterParts(LocalPlayer)
+            if humanoid and humanoid.Health > 0 then
+                humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+            end
+        end))
+        Notify("Infinity Jump", "เปิดใช้งานกระโดดไม่จำกัดแล้ว", Theme.Success)
+    else
+        if NaraHub.Connections["InfinityJumpConn"] then
+            NaraHub.Connections["InfinityJumpConn"]:Disconnect()
+            NaraHub.Connections["InfinityJumpConn"] = nil
+        end
+        Notify("Infinity Jump", "ปิดใช้งานกระโดดไม่จำกัด", Theme.TextSecondary)
+    end
+end
+
+function NaraHub.SetNoclip(enabled)
+    NaraHub.State.NoclipEnabled = enabled
+    if enabled then
+        TrackConnection("NoclipLoop", RunService.Stepped:Connect(function()
+            if not NaraHub.State.NoclipEnabled then return end
+            local char = LocalPlayer.Character
+            if not char then return end
+            for _, part in ipairs(char:GetDescendants()) do
+                if part:IsA("BasePart") then
+                    part.CanCollide = false
+                end
+            end
+        end))
+        Notify("Noclip", "เปิดใช้งานเดินทะลุกำแพง (Noclip)", Theme.Success)
+    else
+        if NaraHub.Connections["NoclipLoop"] then
+            NaraHub.Connections["NoclipLoop"]:Disconnect()
+            NaraHub.Connections["NoclipLoop"] = nil
+        end
+        local char, _, root = GetCharacterParts(LocalPlayer)
+        if char then
+            for _, part in ipairs(char:GetDescendants()) do
+                if part:IsA("BasePart") and part ~= root then
+                    part.CanCollide = true
+                end
+            end
+        end
+        Notify("Noclip", "ปิดใช้งาน Noclip", Theme.TextSecondary)
+    end
+end
+
+function NaraHub.SetInvisible(enabled)
+    NaraHub.State.InvisibleEnabled = enabled
+    ApplyCharacterStates()
+    if enabled then
+        TrackConnection("InvisibleGuard", RunService.Heartbeat:Connect(function()
+            if not NaraHub.State.InvisibleEnabled then return end
+            local char = LocalPlayer.Character
+            if not char then return end
+            for _, obj in ipairs(char:GetDescendants()) do
+                if obj:IsA("BasePart") and obj.Name ~= "HumanoidRootPart" then
+                    obj.LocalTransparencyModifier = 1
+                elseif obj:IsA("Decal") then
+                    obj.Transparency = 1
+                end
+            end
+        end))
+        Notify("Invisible", "เปิดใช้งานล่องหนฝั่งผู้เล่น (Client Visual)", Theme.Success)
+    else
+        if NaraHub.Connections["InvisibleGuard"] then
+            NaraHub.Connections["InvisibleGuard"]:Disconnect()
+            NaraHub.Connections["InvisibleGuard"] = nil
+        end
+        ApplyCharacterStates()
+        Notify("Invisible", "ปิดใช้งานล่องหน", Theme.TextSecondary)
+    end
+end
+
+-- ============================================================================
+-- GAMEPLAY FEATURES — TAB 3: ESP (ROLE ESP, 2D BOX, TRACER)
+-- ============================================================================
+local function ClearPlayerESP(userId)
+    local entry = NaraHub.ESPObjects[userId]
+    if type(entry) == "table" then
+        for _, obj in ipairs(entry) do
+            if typeof(obj) == "Instance" then
+                pcall(function() obj:Destroy() end)
+            elseif type(obj) == "table" and obj.Remove then
+                pcall(function() obj:Remove() end)
+            end
+        end
+    end
+    NaraHub.ESPObjects[userId] = nil
+end
+
+local function EnsurePlayerESP(player)
+    if player == LocalPlayer then return end
+    local entry = NaraHub.ESPObjects[player.UserId]
+    if not entry then
+        entry = {}
+        NaraHub.ESPObjects[player.UserId] = entry
+    end
+
+    local char, _, root = GetCharacterParts(player)
+    local role = GetPlayerRole(player)
+    local color = GetRoleColor(role)
+
+    -- 1. Role ESP (Highlight + Billboard)
+    if NaraHub.State.RoleESPEnabled and char and root then
+        if not entry.Highlight or not entry.Highlight.Parent then
+            local hl = Instance.new("Highlight")
+            hl.Name = "NaraRoleHighlight"
+            hl.Adornee = char
+            hl.FillTransparency = 0.55
+            hl.OutlineTransparency = 0.05
+            hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hl.Parent = char
+            entry.Highlight = hl
+            table.insert(entry, hl)
+        end
+        entry.Highlight.FillColor = color
+        entry.Highlight.OutlineColor = color
+
+        if not entry.Billboard or not entry.Billboard.Parent then
+            local bb = Instance.new("BillboardGui")
+            bb.Name = "NaraRoleTag"
+            bb.Adornee = root
+            bb.Size = UDim2.fromOffset(140, 32)
+            bb.StudsOffset = Vector3.new(0, 3.2, 0)
+            bb.AlwaysOnTop = true
+            bb.Parent = NaraHub.UI.ScreenGui or root
+
+            local lbl = Instance.new("TextLabel")
+            lbl.Size = UDim2.fromScale(1, 1)
+            lbl.BackgroundTransparency = 1
+            lbl.Font = Enum.Font.GothamBold
+            lbl.TextSize = 13
+            lbl.TextStrokeTransparency = 0.25
+            lbl.Parent = bb
+            entry.Billboard = bb
+            entry.TagLabel = lbl
+            table.insert(entry, bb)
+        end
+        if entry.TagLabel then
+            entry.TagLabel.Text = string.format("%s [%s]", player.Name, role)
+            entry.TagLabel.TextColor3 = color
+        end
+    else
+        if entry.Highlight then
+            pcall(function() entry.Highlight:Destroy() end)
+            entry.Highlight = nil
+        end
+        if entry.Billboard then
+            pcall(function() entry.Billboard:Destroy() end)
+            entry.Billboard = nil
+            entry.TagLabel = nil
+        end
+    end
+
+    -- 2. Role ESP 2D (Screen-space UI Box inside ScreenGui so it works reliably across platforms)
+    if NaraHub.State.RoleESP2DEnabled and NaraHub.UI.ScreenGui and char and root then
+        if not entry.Box2D or not entry.Box2D.Parent then
+            local box = Instance.new("Frame")
+            box.Name = "NaraESP2DBox"
+            box.BackgroundTransparency = 0.85
+            box.BorderSizePixel = 0
+            box.ZIndex = 20
+            box.Parent = NaraHub.UI.ScreenGui
+            local stroke = Instance.new("UIStroke")
+            stroke.Thickness = 1.6
+            stroke.Parent = box
+            entry.Box2D = box
+            entry.Box2DStroke = stroke
+            table.insert(entry, box)
+        end
+        if entry.Box2DStroke then
+            entry.Box2DStroke.Color = color
+        end
+        entry.Box2D.BackgroundColor3 = color
+
+        local camera = Workspace.CurrentCamera
+        if camera then
+            local rootPos, onScreen = camera:WorldToViewportPoint(root.Position)
+            if onScreen and rootPos.Z > 0 then
+                local dist = math.max(rootPos.Z, 1)
+                local w = math.clamp(2200 / dist, 18, 220)
+                local h = math.clamp(3200 / dist, 28, 300)
+                entry.Box2D.Visible = true
+                entry.Box2D.Size = UDim2.fromOffset(w, h)
+                entry.Box2D.Position = UDim2.fromOffset(rootPos.X - w * 0.5, rootPos.Y - h * 0.5)
+            else
+                entry.Box2D.Visible = false
+            end
+        end
+    else
+        if entry.Box2D then
+            pcall(function() entry.Box2D:Destroy() end)
+            entry.Box2D = nil
+            entry.Box2DStroke = nil
+        end
+    end
+
+    -- 3. Role ESP Tracer (UI Line from bottom-center to player viewport position)
+    if NaraHub.State.RoleESPTracerEnabled and NaraHub.UI.ScreenGui and root then
+        if not entry.Tracer or not entry.Tracer.Parent then
+            local line = Instance.new("Frame")
+            line.Name = "NaraESPTracer"
+            line.AnchorPoint = Vector2.new(0.5, 0.5)
+            line.BorderSizePixel = 0
+            line.ZIndex = 19
+            line.Parent = NaraHub.UI.ScreenGui
+            entry.Tracer = line
+            table.insert(entry, line)
+        end
+        entry.Tracer.BackgroundColor3 = color
+
+        local camera = Workspace.CurrentCamera
+        if camera then
+            local viewportSize = camera.ViewportSize
+            local targetPos, onScreen = camera:WorldToViewportPoint(root.Position)
+            if onScreen and targetPos.Z > 0 then
+                local startX, startY = viewportSize.X * 0.5, viewportSize.Y
+                local endX, endY = targetPos.X, targetPos.Y
+                local dx, dy = endX - startX, endY - startY
+                local length = math.sqrt(dx * dx + dy * dy)
+                local angle = math.deg(math.atan2(dy, dx))
+                entry.Tracer.Visible = true
+                entry.Tracer.Size = UDim2.fromOffset(math.max(length, 1), 2)
+                entry.Tracer.Position = UDim2.fromOffset((startX + endX) * 0.5, (startY + endY) * 0.5)
+                entry.Tracer.Rotation = angle
+            else
+                entry.Tracer.Visible = false
+            end
+        end
+    else
+        if entry.Tracer then
+            pcall(function() entry.Tracer:Destroy() end)
+            entry.Tracer = nil
+        end
+    end
+end
+
+local function UpdateESPLoopConnection()
+    local anyESP = NaraHub.State.RoleESPEnabled or NaraHub.State.RoleESP2DEnabled or NaraHub.State.RoleESPTracerEnabled
+    if anyESP then
+        if not NaraHub.Connections["RoleESPLoop"] then
+            TrackConnection("RoleESPLoop", RunService.RenderStepped:Connect(function()
+                for _, plr in ipairs(Players:GetPlayers()) do
+                    if plr ~= LocalPlayer then
+                        EnsurePlayerESP(plr)
+                    end
+                end
+            end))
+        end
+    else
+        if NaraHub.Connections["RoleESPLoop"] then
+            NaraHub.Connections["RoleESPLoop"]:Disconnect()
+            NaraHub.Connections["RoleESPLoop"] = nil
+        end
+        ClearAllESP()
+    end
+end
+
+function NaraHub.SetRoleESP(enabled)
+    NaraHub.State.RoleESPEnabled = enabled
+    UpdateESPLoopConnection()
+    Notify("Role ESP", enabled and "เปิดใช้งาน Role ESP (Murderer/Sheriff/Innocent)" or "ปิดใช้งาน Role ESP", enabled and Theme.Success or Theme.TextSecondary)
+end
+
+function NaraHub.SetRoleESP2D(enabled)
+    NaraHub.State.RoleESP2DEnabled = enabled
+    UpdateESPLoopConnection()
+    Notify("Role ESP 2D", enabled and "เปิดใช้งาน Role ESP 2D" or "ปิดใช้งาน Role ESP 2D", enabled and Theme.Success or Theme.TextSecondary)
+end
+
+function NaraHub.SetRoleESPTracer(enabled)
+    NaraHub.State.RoleESPTracerEnabled = enabled
+    UpdateESPLoopConnection()
+    Notify("Role ESP Tracer", enabled and "เปิดใช้งาน Role ESP Tracer" or "ปิดใช้งาน Role ESP Tracer", enabled and Theme.Success or Theme.TextSecondary)
+end
+
+-- ============================================================================
+-- GAMEPLAY FEATURES — TAB 4: KILL / SHOOT
+-- ============================================================================
+function NaraHub.ExecuteLockHeadShoot()
+    local murderer = FindMurdererPlayer()
+    if not murderer then
+        Notify("Lock Head / Auto Shoot", "ไม่พบผู้เล่นที่เป็น Murderer ในรอบนี้", Theme.Cyan)
+        return
+    end
+
+    local _, _, mRoot, mHead = GetCharacterParts(murderer)
+    local targetPart = mHead or mRoot
+    if not targetPart then
+        Notify("Lock Head / Auto Shoot", "ไม่พบตำแหน่งศีรษะของ Murderer", Theme.Danger)
+        return
+    end
+
+    local camera = Workspace.CurrentCamera
+    if camera then
+        camera.CFrame = CFrame.lookAt(camera.CFrame.Position, targetPart.Position)
+    end
+
+    local char = LocalPlayer.Character
+    local tool = nil
+    if char then
+        for _, item in ipairs(char:GetChildren()) do
+            if item:IsA("Tool") then
+                tool = item
+                break
+            end
+        end
+    end
+    if not tool then
+        local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+        if backpack then
+            for _, item in ipairs(backpack:GetChildren()) do
+                if item:IsA("Tool") and (string.find(string.lower(item.Name), "gun", 1, true) or string.find(string.lower(item.Name), "revolver", 1, true)) then
+                    tool = item
+                    if char then
+                        tool.Parent = char
+                    end
+                    break
+                end
+            end
+        end
+    end
+
+    if tool and tool:IsA("Tool") then
+        pcall(function()
+            tool:Activate()
+        end)
+        Notify("Lock Head / Auto Shoot", "ล็อกเป้าที่หัว Murderer (" .. murderer.Name .. ") และสั่งยิงแล้ว", Theme.Success)
+    else
+        Notify("Lock Head / Auto Shoot", "ล็อกเป้าที่หัว Murderer (" .. murderer.Name .. ") แล้ว (ไม่พบปืนในมือ)", Theme.Cyan)
+    end
+end
+
+local function CreateMobileShootButton()
+    local gui = NaraHub.UI.ScreenGui
+    if not gui then return end
+    if NaraHub.UI.MobileShootButton and NaraHub.UI.MobileShootButton.Parent then
+        NaraHub.UI.MobileShootButton.Visible = NaraHub.State.LockHeadAutoShootEnabled
+        return
+    end
+
+    -- Standard mobile jump button sits around bottom-right; place special shoot button adjacent at same size (64x64)
+    local btn = Instance.new("ImageButton")
+    btn.Name = "NaraMobileShootButton"
+    btn.Size = UDim2.fromOffset(64, 64)
+    btn.Position = UDim2.new(1, -168, 1, -116)
+    btn.BackgroundColor3 = Theme.PurpleDark
+    btn.BackgroundTransparency = 0.12
+    btn.BorderSizePixel = 0
+    btn.Visible = NaraHub.State.LockHeadAutoShootEnabled
+    btn.ZIndex = 75
+    btn.Parent = gui
+
+    AddCorner(btn, 32)
+    AddStroke(btn, Theme.Cyan, 2, 0.1)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.fromScale(1, 1)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 12
+    lbl.TextColor3 = Theme.TextPrimary
+    lbl.Text = "SHOOT"
+    lbl.Parent = btn
+
+    TrackAnonConnection(btn.Activated:Connect(function()
+        NaraHub.ExecuteLockHeadShoot()
+    end))
+
+    NaraHub.UI.MobileShootButton = btn
+end
+
+function NaraHub.SetLockHeadAutoShoot(enabled)
+    NaraHub.State.LockHeadAutoShootEnabled = enabled
+    CreateMobileShootButton()
+    if NaraHub.UI.MobileShootButton then
+        NaraHub.UI.MobileShootButton.Visible = enabled
+    end
+
+    if enabled then
+        TrackConnection("LockHeadLoop", RunService.RenderStepped:Connect(function()
+            if not NaraHub.State.LockHeadAutoShootEnabled then return end
+            local murderer = FindMurdererPlayer()
+            if not murderer then return end
+            local _, _, mRoot, mHead = GetCharacterParts(murderer)
+            local targetPart = mHead or mRoot
+            local camera = Workspace.CurrentCamera
+            if targetPart and camera then
+                camera.CFrame = CFrame.lookAt(camera.CFrame.Position, targetPart.Position)
+            end
+        end))
+        Notify("Lock Head / Auto Shoot", "เปิดใช้งาน Lock Head และปุ่มยิงพิเศษแล้ว", Theme.Success)
+    else
+        if NaraHub.Connections["LockHeadLoop"] then
+            NaraHub.Connections["LockHeadLoop"]:Disconnect()
+            NaraHub.Connections["LockHeadLoop"] = nil
+        end
+        Notify("Lock Head / Auto Shoot", "ปิดใช้งาน Lock Head / Auto Shoot", Theme.TextSecondary)
+    end
+end
+
+function NaraHub.BringAllKill()
+    Notify(
+        "Bring All / Kill",
+        "การดึงผู้เล่นอื่นหรือบังคับฆ่าต้องผ่าน Server Authority ของเกม Client ไม่สามารถย้ายตำแหน่งผู้เล่นอื่นให้มีผลบนเซิร์ฟเวอร์ได้",
+        Theme.PurpleBright
+    )
+end
+
+function NaraHub.BringSheriffKill()
+    local sheriff = FindSheriffPlayer()
+    local label = sheriff and (" (" .. sheriff.Name .. ")") or ""
+    Notify(
+        "Bring Sheriff / Kill" .. label,
+        "ระบบควบคุมตำแหน่งผู้เล่นอื่นอยู่ภายใต้ Server Authority ของ Roblox จึงทำได้เฉพาะส่วนที่ได้รับอนุญาต",
+        Theme.PurpleBright
+    )
+end
+
+function NaraHub.BringNearestKill()
+    Notify(
+        "Bring Nearest / Kill",
+        "ระบบควบคุมตำแหน่งผู้เล่นอื่นอยู่ภายใต้ Server Authority ของ Roblox จึงทำได้เฉพาะส่วนที่ได้รับอนุญาต",
+        Theme.PurpleBright
+    )
+end
+
+-- ============================================================================
+-- GAMEPLAY FEATURES — TAB 5: TELEPORT
+-- ============================================================================
+function NaraHub.TeleportToPlayer(targetPlayer)
+    if not targetPlayer then
+        Notify("Teleport To Player", "กรุณาเลือกผู้เล่นจากรายการก่อน", Theme.Cyan)
+        return
+    end
+    local _, _, myRoot = GetCharacterParts(LocalPlayer)
+    local _, _, tRoot = GetCharacterParts(targetPlayer)
+    if not myRoot then
+        Notify("Teleport To Player", "ไม่พบตัวละครของคุณ", Theme.Danger)
+        return
+    end
+    if not tRoot then
+        Notify("Teleport To Player", "ไม่พบตัวละครของ " .. tostring(targetPlayer.Name), Theme.Danger)
+        return
+    end
+    myRoot.CFrame = tRoot.CFrame * CFrame.new(0, 0, -3.5)
+    Notify("Teleport To Player", "วาร์ปไปยัง " .. targetPlayer.Name .. " แล้ว", Theme.Success)
+end
+
+function NaraHub.TeleportToMurderer()
+    local murderer = FindMurdererPlayer()
+    if not murderer then
+        Notify("Teleport To Murderer", "ไม่พบผู้เล่นที่เป็น Murderer", Theme.Cyan)
+        return
+    end
+    NaraHub.TeleportToPlayer(murderer)
+end
+
+function NaraHub.TeleportToSheriff()
+    local sheriff = FindSheriffPlayer()
+    if not sheriff then
+        Notify("Teleport To Sheriff", "ไม่พบผู้เล่นที่เป็น Sheriff", Theme.Cyan)
+        return
+    end
+    NaraHub.TeleportToPlayer(sheriff)
+end
+
+-- ============================================================================
+-- UI BUILDER COMPONENTS (TOGGLE, SLIDER, DROPDOWN, DRAG, RESIZE)
+-- ============================================================================
+local function CreateFeatureCard(parent, title, subtitle, orderIndex)
+    local card = Instance.new("Frame")
+    card.Name = "Card_" .. tostring(orderIndex)
+    card.Size = UDim2.new(1, -8, 0, 56)
+    card.BackgroundColor3 = Theme.Card
+    card.BorderSizePixel = 0
+    card.LayoutOrder = orderIndex
+    card.Parent = parent
+
+    AddCorner(card, 10)
+    local stroke = AddStroke(card, Theme.Stroke, 1, 0.55)
+
+    local tLabel = Instance.new("TextLabel")
+    tLabel.Size = UDim2.new(0.66, -12, 0, 22)
+    tLabel.Position = UDim2.fromOffset(14, 7)
+    tLabel.BackgroundTransparency = 1
+    tLabel.Font = Enum.Font.GothamBold
+    tLabel.TextSize = 13
+    tLabel.TextXAlignment = Enum.TextXAlignment.Left
+    tLabel.TextTruncate = Enum.TextTruncate.AtEnd
+    tLabel.TextColor3 = Theme.TextPrimary
+    tLabel.Text = title
+    tLabel.Parent = card
+
+    local sLabel = Instance.new("TextLabel")
+    sLabel.Size = UDim2.new(0.66, -12, 0, 18)
+    sLabel.Position = UDim2.fromOffset(14, 29)
+    sLabel.BackgroundTransparency = 1
+    sLabel.Font = Enum.Font.Gotham
+    sLabel.TextSize = 11
+    sLabel.TextXAlignment = Enum.TextXAlignment.Left
+    sLabel.TextTruncate = Enum.TextTruncate.AtEnd
+    sLabel.TextColor3 = Theme.TextSecondary
+    sLabel.Text = subtitle
+    sLabel.Parent = card
+
+    return card, stroke
+end
+
+local function CreateActionButton(parent, title, subtitle, buttonText, orderIndex, onClick)
+    local card, stroke = CreateFeatureCard(parent, title, subtitle, orderIndex)
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.fromOffset(118, 34)
+    btn.Position = UDim2.new(1, -130, 0.5, -17)
+    btn.BackgroundColor3 = Theme.PurpleDark
+    btn.BorderSizePixel = 0
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 12
+    btn.TextColor3 = Theme.TextPrimary
+    btn.Text = buttonText
+    btn.AutoButtonColor = false
+    btn.Parent = card
+
+    AddCorner(btn, 8)
+    AddStroke(btn, Theme.Cyan, 1.1, 0.25)
+
+    TrackAnonConnection(btn.MouseEnter:Connect(function()
+        Tween(btn, TweenInfo.new(0.15), { BackgroundColor3 = Theme.PurpleNeon })
+        Tween(stroke, TweenInfo.new(0.15), { Transparency = 0.2 })
+    end))
+    TrackAnonConnection(btn.MouseLeave:Connect(function()
+        Tween(btn, TweenInfo.new(0.15), { BackgroundColor3 = Theme.PurpleDark })
+        Tween(stroke, TweenInfo.new(0.15), { Transparency = 0.55 })
+    end))
+    TrackAnonConnection(btn.Activated:Connect(function()
+        Tween(btn, TweenInfo.new(0.08), { Size = UDim2.fromOffset(112, 31) })
+        task.delay(0.08, function()
+            if btn and btn.Parent then
+                Tween(btn, TweenInfo.new(0.12), { Size = UDim2.fromOffset(118, 34) })
+            end
+        end)
+        if onClick then
+            onClick()
+        end
+    end))
+
+    return card
+end
+
+local function CreateToggleCard(parent, title, subtitle, initialState, orderIndex, onToggle)
+    local card, stroke = CreateFeatureCard(parent, title, subtitle, orderIndex)
+    local state = initialState and true or false
+
+    local track = Instance.new("TextButton")
+    track.Size = UDim2.fromOffset(50, 26)
+    track.Position = UDim2.new(1, -64, 0.5, -13)
+    track.BackgroundColor3 = state and Theme.PurpleNeon or Color3.fromRGB(45, 42, 68)
+    track.BorderSizePixel = 0
+    track.Text = ""
+    track.AutoButtonColor = false
+    track.Parent = card
+
+    AddCorner(track, 13)
+    AddStroke(track, state and Theme.Cyan or Theme.Stroke, 1.1, 0.2)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.fromOffset(20, 20)
+    knob.Position = state and UDim2.fromOffset(27, 3) or UDim2.fromOffset(3, 3)
+    knob.BackgroundColor3 = Theme.TextPrimary
+    knob.BorderSizePixel = 0
+    knob.Parent = track
+    AddCorner(knob, 10)
+
+    local function ApplyVisual(newState)
+        state = newState
+        Tween(track, TweenInfo.new(0.18, Enum.EasingStyle.Quad), {
+            BackgroundColor3 = state and Theme.PurpleNeon or Color3.fromRGB(45, 42, 68)
+        })
+        Tween(knob, TweenInfo.new(0.18, Enum.EasingStyle.Quad), {
+            Position = state and UDim2.fromOffset(27, 3) or UDim2.fromOffset(3, 3)
+        })
+        Tween(stroke, TweenInfo.new(0.18), {
+            Transparency = state and 0.15 or 0.55
+        })
+    end
+
+    TrackAnonConnection(track.Activated:Connect(function()
+        ApplyVisual(not state)
+        if onToggle then
+            onToggle(state)
+        end
+    end))
+
+    return card, function(val) ApplyVisual(val) end
+end
+
+local function CreateSliderCard(parent, title, subtitle, minVal, maxVal, defaultVal, orderIndex, onChanged)
+    local card = Instance.new("Frame")
+    card.Name = "SliderCard_" .. tostring(orderIndex)
+    card.Size = UDim2.new(1, -8, 0, 74)
+    card.BackgroundColor3 = Theme.Card
+    card.BorderSizePixel = 0
+    card.LayoutOrder = orderIndex
+    card.Parent = parent
+
+    AddCorner(card, 10)
+    AddStroke(card, Theme.Stroke, 1, 0.5)
+
+    local currentVal = math.clamp(defaultVal or minVal, minVal, maxVal)
+
+    local tLabel = Instance.new("TextLabel")
+    tLabel.Size = UDim2.new(0.7, -12, 0, 20)
+    tLabel.Position = UDim2.fromOffset(14, 7)
+    tLabel.BackgroundTransparency = 1
+    tLabel.Font = Enum.Font.GothamBold
+    tLabel.TextSize = 13
+    tLabel.TextXAlignment = Enum.TextXAlignment.Left
+    tLabel.TextColor3 = Theme.TextPrimary
+    tLabel.Text = title
+    tLabel.Parent = card
+
+    local vLabel = Instance.new("TextLabel")
+    vLabel.Size = UDim2.fromOffset(70, 20)
+    vLabel.Position = UDim2.new(1, -84, 0, 7)
+    vLabel.BackgroundTransparency = 1
+    vLabel.Font = Enum.Font.GothamBold
+    vLabel.TextSize = 12
+    vLabel.TextXAlignment = Enum.TextXAlignment.Right
+    vLabel.TextColor3 = Theme.Cyan
+    vLabel.Text = tostring(currentVal)
+    vLabel.Parent = card
+
+    local sLabel = Instance.new("TextLabel")
+    sLabel.Size = UDim2.new(1, -28, 0, 16)
+    sLabel.Position = UDim2.fromOffset(14, 25)
+    sLabel.BackgroundTransparency = 1
+    sLabel.Font = Enum.Font.Gotham
+    sLabel.TextSize = 11
+    sLabel.TextXAlignment = Enum.TextXAlignment.Left
+    sLabel.TextColor3 = Theme.TextSecondary
+    sLabel.Text = subtitle
+    sLabel.Parent = card
+
+    local barBg = Instance.new("Frame")
+    barBg.Size = UDim2.new(1, -28, 0, 10)
+    barBg.Position = UDim2.fromOffset(14, 50)
+    barBg.BackgroundColor3 = Color3.fromRGB(38, 35, 58)
+    barBg.BorderSizePixel = 0
+    barBg.Parent = card
+    AddCorner(barBg, 5)
+
+    local fill = Instance.new("Frame")
+    local ratio = (currentVal - minVal) / math.max(maxVal - minVal, 1)
+    fill.Size = UDim2.new(ratio, 0, 1, 0)
+    fill.BackgroundColor3 = Theme.PurpleNeon
+    fill.BorderSizePixel = 0
+    fill.Parent = barBg
+    AddCorner(fill, 5)
+    AddGradient(fill, Theme.PurpleNeon, Theme.Cyan, 0)
+
+    local dragging = false
+
+    local function UpdateFromInputX(inputX)
+        local absPos = barBg.AbsolutePosition.X
+        local absSize = math.max(barBg.AbsoluteSize.X, 1)
+        local alpha = math.clamp((inputX - absPos) / absSize, 0, 1)
+        local stepped = math.floor((minVal + alpha * (maxVal - minVal)) + 0.5)
+        stepped = math.clamp(stepped, minVal, maxVal)
+        currentVal = stepped
+        local newAlpha = (currentVal - minVal) / math.max(maxVal - minVal, 1)
+        fill.Size = UDim2.new(newAlpha, 0, 1, 0)
+        vLabel.Text = tostring(currentVal)
+        if onChanged then
+            onChanged(currentVal)
+        end
+    end
+
+    TrackAnonConnection(barBg.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            UpdateFromInputX(input.Position.X)
+        end
+    end))
+
+    TrackAnonConnection(UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            UpdateFromInputX(input.Position.X)
+        end
+    end))
+
+    TrackAnonConnection(UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+
+    return card
+end
+
+-- ============================================================================
+-- LOADING SCREEN (REAL PROGRESS & STATUS)
+-- ============================================================================
+local function RunLoadingScreen(screenGui, onComplete)
+    local overlay = Instance.new("Frame")
+    overlay.Name = "LoadingScreenOverlay"
+    overlay.Size = UDim2.fromScale(1, 1)
+    overlay.Position = UDim2.fromScale(0, 0)
+    overlay.BackgroundColor3 = Color3.fromRGB(6, 6, 10)
+    overlay.BorderSizePixel = 0
+    overlay.ZIndex = 100
+    overlay.Parent = screenGui
+
+    NaraHub.UI.LoadingFrame = overlay
+
+    local centerBox = Instance.new("Frame")
+    centerBox.Size = UDim2.fromOffset(380, 220)
+    centerBox.AnchorPoint = Vector2.new(0.5, 0.5)
+    centerBox.Position = UDim2.fromScale(0.5, 0.5)
+    centerBox.BackgroundColor3 = Theme.Panel
+    centerBox.BackgroundTransparency = 0.12
+    centerBox.BorderSizePixel = 0
+    centerBox.ZIndex = 101
+    centerBox.Parent = overlay
+
+    AddCorner(centerBox, 16)
+    AddStroke(centerBox, Theme.PurpleNeon, 1.8, 0.15)
+
+    local logoTitle = Instance.new("TextLabel")
+    logoTitle.Size = UDim2.new(1, -24, 0, 34)
+    logoTitle.Position = UDim2.fromOffset(12, 22)
+    logoTitle.BackgroundTransparency = 1
+    logoTitle.Font = Enum.Font.GothamBlack
+    logoTitle.TextSize = 26
+    logoTitle.TextColor3 = Theme.PurpleBright
+    logoTitle.Text = "NARA HUB"
+    logoTitle.ZIndex = 102
+    logoTitle.Parent = centerBox
+
+    local subGame = Instance.new("TextLabel")
+    subGame.Size = UDim2.new(1, -24, 0, 20)
+    subGame.Position = UDim2.fromOffset(12, 56)
+    subGame.BackgroundTransparency = 1
+    subGame.Font = Enum.Font.GothamBold
+    subGame.TextSize = 13
+    subGame.TextColor3 = Theme.Cyan
+    subGame.Text = "MURDER MYSTERY 2"
+    subGame.ZIndex = 102
+    subGame.Parent = centerBox
+
+    local statusLabel = Instance.new("TextLabel")
+    statusLabel.Size = UDim2.new(1, -28, 0, 22)
+    statusLabel.Position = UDim2.fromOffset(14, 96)
+    statusLabel.BackgroundTransparency = 1
+    statusLabel.Font = Enum.Font.GothamMedium
+    statusLabel.TextSize = 12
+    statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+    statusLabel.TextColor3 = Theme.TextPrimary
+    statusLabel.Text = "กำลังโหลด Script..."
+    statusLabel.ZIndex = 102
+    statusLabel.Parent = centerBox
+
+    local percentLabel = Instance.new("TextLabel")
+    percentLabel.Size = UDim2.fromOffset(60, 22)
+    percentLabel.Position = UDim2.new(1, -74, 0, 96)
+    percentLabel.BackgroundTransparency = 1
+    percentLabel.Font = Enum.Font.GothamBold
+    percentLabel.TextSize = 12
+    percentLabel.TextXAlignment = Enum.TextXAlignment.Right
+    percentLabel.TextColor3 = Theme.PurpleBright
+    percentLabel.Text = "0%"
+    percentLabel.ZIndex = 102
+    percentLabel.Parent = centerBox
+
+    local barTrack = Instance.new("Frame")
+    barTrack.Size = UDim2.new(1, -28, 0, 14)
+    barTrack.Position = UDim2.fromOffset(14, 126)
+    barTrack.BackgroundColor3 = Color3.fromRGB(26, 23, 42)
+    barTrack.BorderSizePixel = 0
+    barTrack.ZIndex = 102
+    barTrack.Parent = centerBox
+    AddCorner(barTrack, 7)
+    AddStroke(barTrack, Theme.PurpleNeon, 1, 0.35)
+
+    local barFill = Instance.new("Frame")
+    barFill.Size = UDim2.new(0, 0, 1, 0)
+    barFill.BackgroundColor3 = Theme.PurpleNeon
+    barFill.BorderSizePixel = 0
+    barFill.ZIndex = 103
+    barFill.Parent = barTrack
+    AddCorner(barFill, 7)
+    AddGradient(barFill, Theme.PurpleNeon, Theme.Cyan, 0)
+
+    local detailLabel = Instance.new("TextLabel")
+    detailLabel.Size = UDim2.new(1, -28, 0, 20)
+    detailLabel.Position = UDim2.fromOffset(14, 152)
+    detailLabel.BackgroundTransparency = 1
+    detailLabel.Font = Enum.Font.Gotham
+    detailLabel.TextSize = 11
+    detailLabel.TextXAlignment = Enum.TextXAlignment.Left
+    detailLabel.TextColor3 = Theme.TextSecondary
+    detailLabel.Text = "กำลังตรวจสอบบริการและตัวละคร..."
+    detailLabel.ZIndex = 102
+    detailLabel.Parent = centerBox
+
+    local function SetProgress(pct, statusText, detailText)
+        local clamped = math.clamp(pct, 0, 100)
+        percentLabel.Text = tostring(math.floor(clamped)) .. "%"
+        if statusText then
+            statusLabel.Text = statusText
+        end
+        if detailText then
+            detailLabel.Text = detailText
+        end
+        Tween(barFill, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            Size = UDim2.new(clamped / 100, 0, 1, 0)
+        })
+    end
+
+    -- Step 1: Verify LocalPlayer & PlayerGui
+    SetProgress(20, "กำลังโหลด Script...", "ตรวจสอบ LocalPlayer และ UI Container...")
+    task.wait(0.15)
+    local hasPlayer = LocalPlayer ~= nil
+
+    -- Step 2: Wait for Character / Humanoid readiness
+    SetProgress(48, "กำลังโหลด Script...", "เตรียมระบบ Character และ Event Guard...")
+    if hasPlayer and not LocalPlayer.Character then
+        pcall(function()
+            LocalPlayer.CharacterAdded:Wait()
+        end)
+    end
+    task.wait(0.15)
+
+    -- Step 3: Build Main UI & Tabs
+    SetProgress(76, "กำลังโหลด Script...", "สร้างหน้าต่าง NARA HUB และแท็บทั้ง 5 ส่วน...")
+    if onComplete then
+        onComplete()
+    end
+    task.wait(0.15)
+
+    -- Step 4: Finalize 100%
+    SetProgress(100, "โหลดเสร็จสิ้น!", "พร้อมใช้งาน NARA HUB | MURDER MYSTERY 2")
+    task.wait(0.35)
+
+    for _, desc in ipairs(overlay:GetDescendants()) do
+        if desc:IsA("TextLabel") then
+            Tween(desc, TweenInfo.new(0.25), { TextTransparency = 1, TextStrokeTransparency = 1 })
+        elseif desc:IsA("Frame") then
+            Tween(desc, TweenInfo.new(0.25), { BackgroundTransparency = 1 })
+        elseif desc:IsA("UIStroke") then
+            Tween(desc, TweenInfo.new(0.25), { Transparency = 1 })
+        end
+    end
+
+    local fadeTween = Tween(overlay, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        BackgroundTransparency = 1
+    })
+    if fadeTween then
+        fadeTween.Completed:Wait()
+    end
+    pcall(function() overlay:Destroy() end)
+    NaraHub.UI.LoadingFrame = nil
+    NaraHub.State.Loaded = true
+end
+
+-- ============================================================================
+-- MAIN UI CONSTRUCTION (FLOATING BUTTON, WINDOW, TABS, CONFIRM DIALOG)
+-- ============================================================================
+local function BuildMainUI(screenGui)
+    -- Floating Button (Always accessible, draggable, opens/closes UI)
+    local floatBtn = Instance.new("TextButton")
+    floatBtn.Name = "NaraFloatingButton"
+    floatBtn.Size = UDim2.fromOffset(54, 54)
+    floatBtn.Position = UDim2.new(0, 18, 0.5, -27)
+    floatBtn.BackgroundColor3 = Theme.Panel
+    floatBtn.BorderSizePixel = 0
+    floatBtn.Text = "NH"
+    floatBtn.Font = Enum.Font.GothamBlack
+    floatBtn.TextSize = 16
+    floatBtn.TextColor3 = Theme.Cyan
+    floatBtn.AutoButtonColor = false
+    floatBtn.ZIndex = 65
+    floatBtn.Parent = screenGui
+
+    AddCorner(floatBtn, 27)
+    AddStroke(floatBtn, Theme.PurpleNeon, 1.8, 0.1)
+    AddGradient(floatBtn, Theme.Panel, Theme.PurpleDark, 135)
+
+    NaraHub.UI.FloatingButton = floatBtn
+
+    -- Main Window
+    local mainFrame = Instance.new("Frame")
+    mainFrame.Name = "NaraMainWindow"
+    mainFrame.Size = NaraHub.SavedSize
+    mainFrame.Position = NaraHub.SavedPosition
+    mainFrame.BackgroundColor3 = Theme.Background
+    mainFrame.BackgroundTransparency = 0.05
+    mainFrame.BorderSizePixel = 0
+    mainFrame.ClipsDescendants = true
+    mainFrame.ZIndex = 30
+    mainFrame.Parent = screenGui
+
+    AddCorner(mainFrame, 14)
+    AddStroke(mainFrame, Theme.PurpleNeon, 1.6, 0.15)
+    NaraHub.UI.MainFrame = mainFrame
+
+    -- Top Header Bar
+    local topBar = Instance.new("Frame")
+    topBar.Name = "TopBar"
+    topBar.Size = UDim2.new(1, 0, 0, 44)
+    topBar.Position = UDim2.fromOffset(0, 0)
+    topBar.BackgroundColor3 = Theme.Panel
+    topBar.BorderSizePixel = 0
+    topBar.ZIndex = 32
+    topBar.Parent = mainFrame
+    AddCorner(topBar, 14)
+
+    local topBarPatch = Instance.new("Frame")
+    topBarPatch.Size = UDim2.new(1, 0, 0, 14)
+    topBarPatch.Position = UDim2.new(0, 0, 1, -14)
+    topBarPatch.BackgroundColor3 = Theme.Panel
+    topBarPatch.BorderSizePixel = 0
+    topBarPatch.ZIndex = 31
+    topBarPatch.Parent = topBar
+
+    local titleLabel = Instance.new("TextLabel")
+    titleLabel.Size = UDim2.new(1, -150, 1, 0)
+    titleLabel.Position = UDim2.fromOffset(16, 0)
+    titleLabel.BackgroundTransparency = 1
+    titleLabel.Font = Enum.Font.GothamBlack
+    titleLabel.TextSize = 14
+    titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+    titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
+    titleLabel.TextColor3 = Theme.TextPrimary
+    titleLabel.Text = "NARA HUB | MURDER MYSTERY 2"
+    titleLabel.ZIndex = 33
+    titleLabel.Parent = topBar
+
+    local function MakeControlButton(text, offsetX, accentColor, callback)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.fromOffset(30, 28)
+        btn.Position = UDim2.new(1, offsetX, 0.5, -14)
+        btn.BackgroundColor3 = Theme.Card
+        btn.BorderSizePixel = 0
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 13
+        btn.TextColor3 = accentColor
+        btn.Text = text
+        btn.AutoButtonColor = false
+        btn.ZIndex = 34
+        btn.Parent = topBar
+        AddCorner(btn, 7)
+        AddStroke(btn, accentColor, 1, 0.45)
+
+        TrackAnonConnection(btn.Activated:Connect(function()
+            Tween(btn, TweenInfo.new(0.08), { Size = UDim2.fromOffset(27, 25) })
+            task.delay(0.08, function()
+                if btn and btn.Parent then
+                    Tween(btn, TweenInfo.new(0.1), { Size = UDim2.fromOffset(30, 28) })
+                end
+            end)
+            if callback then
+                callback()
+            end
+        end))
+        return btn
+    end
+
+    -- Close Confirmation Modal
+    local confirmOverlay = Instance.new("Frame")
+    confirmOverlay.Name = "CloseConfirmOverlay"
+    confirmOverlay.Size = UDim2.fromScale(1, 1)
+    confirmOverlay.Position = UDim2.fromScale(0, 0)
+    confirmOverlay.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    confirmOverlay.BackgroundTransparency = 0.45
+    confirmOverlay.Visible = false
+    confirmOverlay.ZIndex = 80
+    confirmOverlay.Parent = mainFrame
+    NaraHub.UI.ConfirmDialog = confirmOverlay
+
+    local confirmBox = Instance.new("Frame")
+    confirmBox.Size = UDim2.fromOffset(320, 156)
+    confirmBox.AnchorPoint = Vector2.new(0.5, 0.5)
+    confirmBox.Position = UDim2.fromScale(0.5, 0.5)
+    confirmBox.BackgroundColor3 = Theme.Panel
+    confirmBox.BorderSizePixel = 0
+    confirmBox.ZIndex = 81
+    confirmBox.Parent = confirmOverlay
+    AddCorner(confirmBox, 12)
+    AddStroke(confirmBox, Theme.PurpleNeon, 1.5, 0.15)
+
+    local cTitle = Instance.new("TextLabel")
+    cTitle.Size = UDim2.new(1, -24, 0, 26)
+    cTitle.Position = UDim2.fromOffset(12, 16)
+    cTitle.BackgroundTransparency = 1
+    cTitle.Font = Enum.Font.GothamBold
+    cTitle.TextSize = 14
+    cTitle.TextColor3 = Theme.TextPrimary
+    cTitle.Text = "ยืนยันการปิด NARA HUB?"
+    cTitle.ZIndex = 82
+    cTitle.Parent = confirmBox
+
+    local cSub = Instance.new("TextLabel")
+    cSub.Size = UDim2.new(1, -24, 0, 34)
+    cSub.Position = UDim2.fromOffset(12, 42)
+    cSub.BackgroundTransparency = 1
+    cSub.Font = Enum.Font.Gotham
+    cSub.TextSize = 11
+    cSub.TextWrapped = true
+    cSub.TextColor3 = Theme.TextSecondary
+    cSub.Text = "ระบบจะล้าง Connection และเอฟเฟกต์ทั้งหมดเมื่อยืนยัน"
+    cSub.ZIndex = 82
+    cSub.Parent = confirmBox
+
+    local cancelBtn = Instance.new("TextButton")
+    cancelBtn.Size = UDim2.fromOffset(126, 34)
+    cancelBtn.Position = UDim2.fromOffset(22, 102)
+    cancelBtn.BackgroundColor3 = Theme.Card
+    cancelBtn.BorderSizePixel = 0
+    cancelBtn.Font = Enum.Font.GothamBold
+    cancelBtn.TextSize = 12
+    cancelBtn.TextColor3 = Theme.Cyan
+    cancelBtn.Text = "Cancel"
+    cancelBtn.ZIndex = 82
+    cancelBtn.Parent = confirmBox
+    AddCorner(cancelBtn, 8)
+    AddStroke(cancelBtn, Theme.Cyan, 1.2, 0.25)
+
+    local confirmBtn = Instance.new("TextButton")
+    confirmBtn.Size = UDim2.fromOffset(126, 34)
+    confirmBtn.Position = UDim2.new(1, -148, 0, 102)
+    confirmBtn.BackgroundColor3 = Theme.Danger
+    confirmBtn.BorderSizePixel = 0
+    confirmBtn.Font = Enum.Font.GothamBold
+    confirmBtn.TextSize = 12
+    confirmBtn.TextColor3 = Theme.TextPrimary
+    confirmBtn.Text = "Confirm"
+    confirmBtn.ZIndex = 82
+    confirmBtn.Parent = confirmBox
+    AddCorner(confirmBtn, 8)
+
+    TrackAnonConnection(cancelBtn.Activated:Connect(function()
+        confirmOverlay.Visible = false
+    end))
+
+    TrackAnonConnection(confirmBtn.Activated:Connect(function()
+        confirmOverlay.Visible = false
+        NaraHub.CleanupAll()
+    end))
+
+    -- Body Container (Sidebar + Content)
+    local bodyFrame = Instance.new("Frame")
+    bodyFrame.Name = "BodyFrame"
+    bodyFrame.Size = UDim2.new(1, 0, 1, -44)
+    bodyFrame.Position = UDim2.fromOffset(0, 44)
+    bodyFrame.BackgroundTransparency = 1
+    bodyFrame.ZIndex = 31
+    bodyFrame.Parent = mainFrame
+
+    local sidebar = Instance.new("ScrollingFrame")
+    sidebar.Name = "SidebarTabs"
+    sidebar.Size = UDim2.new(0, 152, 1, -12)
+    sidebar.Position = UDim2.fromOffset(8, 6)
+    sidebar.BackgroundColor3 = Theme.Panel
+    sidebar.BorderSizePixel = 0
+    sidebar.ScrollBarThickness = 3
+    sidebar.CanvasSize = UDim2.fromOffset(0, 0)
+    sidebar.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    sidebar.ZIndex = 32
+    sidebar.Parent = bodyFrame
+    AddCorner(sidebar, 10)
+    AddStroke(sidebar, Theme.Stroke, 1, 0.5)
+
+    local sideLayout = Instance.new("UIListLayout")
+    sideLayout.Padding = UDim.new(0, 6)
+    sideLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    sideLayout.Parent = sidebar
+
+    local sidePad = Instance.new("UIPadding")
+    sidePad.PaddingTop = UDim.new(0, 8)
+    sidePad.PaddingBottom = UDim.new(0, 8)
+    sidePad.PaddingLeft = UDim.new(0, 6)
+    sidePad.PaddingRight = UDim.new(0, 6)
+    sidePad.Parent = sidebar
+
+    local contentArea = Instance.new("Frame")
+    contentArea.Name = "ContentArea"
+    contentArea.Size = UDim2.new(1, -172, 1, -12)
+    contentArea.Position = UDim2.fromOffset(166, 6)
+    contentArea.BackgroundColor3 = Theme.Panel
+    contentArea.BorderSizePixel = 0
+    contentArea.ZIndex = 32
+    contentArea.Parent = bodyFrame
+    AddCorner(contentArea, 10)
+    AddStroke(contentArea, Theme.Stroke, 1, 0.5)
+    NaraHub.UI.ContentContainer = contentArea
+
+    -- Minimize / Maximize / Close Buttons
+    MakeControlButton("X", -38, Theme.Danger, function()
+        confirmOverlay.Visible = true
+    end)
+
+    MakeControlButton("+", -72, Theme.Cyan, function()
+        if not NaraHub.State.Maximized then
+            NaraHub.SavedSize = mainFrame.Size
+            NaraHub.SavedPosition = mainFrame.Position
+            NaraHub.State.Maximized = true
+            NaraHub.State.Minimized = false
+            bodyFrame.Visible = true
+            Tween(mainFrame, TweenInfo.new(0.22, Enum.EasingStyle.Quint), {
+                Size = UDim2.new(0.86, 0, 0.84, 0),
+                Position = UDim2.fromScale(0.07, 0.08)
+            })
+        else
+            NaraHub.State.Maximized = false
+            Tween(mainFrame, TweenInfo.new(0.22, Enum.EasingStyle.Quint), {
+                Size = NaraHub.SavedSize,
+                Position = NaraHub.SavedPosition
+            })
+        end
+    end)
+
+    MakeControlButton("-", -106, Theme.PurpleBright, function()
+        NaraHub.State.Minimized = not NaraHub.State.Minimized
+        NaraHub.State.Maximized = false
+        if NaraHub.State.Minimized then
+            NaraHub.SavedSize = mainFrame.Size
+            bodyFrame.Visible = false
+            Tween(mainFrame, TweenInfo.new(0.2, Enum.EasingStyle.Quad), {
+                Size = UDim2.new(0, mainFrame.Size.X.Offset, 0, 44)
+            })
+        else
+            Tween(mainFrame, TweenInfo.new(0.2, Enum.EasingStyle.Quad), {
+                Size = NaraHub.SavedSize
+            })
+            task.delay(0.12, function()
+                if not NaraHub.State.Minimized and bodyFrame and bodyFrame.Parent then
+                    bodyFrame.Visible = true
+                end
+            end)
+        end
+    end)
+
+    -- Bottom-Right Resize Grip
+    local resizeGrip = Instance.new("TextButton")
+    resizeGrip.Name = "ResizeGrip"
+    resizeGrip.Size = UDim2.fromOffset(22, 22)
+    resizeGrip.Position = UDim2.new(1, -22, 1, -22)
+    resizeGrip.BackgroundColor3 = Theme.PurpleDark
+    resizeGrip.BackgroundTransparency = 0.25
+    resizeGrip.BorderSizePixel = 0
+    resizeGrip.Text = "⤡"
+    resizeGrip.Font = Enum.Font.GothamBold
+    resizeGrip.TextSize = 12
+    resizeGrip.TextColor3 = Theme.Cyan
+    resizeGrip.AutoButtonColor = false
+    resizeGrip.ZIndex = 40
+    resizeGrip.Parent = mainFrame
+    AddCorner(resizeGrip, 6)
+
+    -- Dragging Floating Button
+    do
+        local draggingFloat = false
+        local dragStartPos, startGuiPos
+
+        TrackAnonConnection(floatBtn.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                draggingFloat = true
+                dragStartPos = input.Position
+                startGuiPos = floatBtn.Position
+            end
+        end))
+
+        TrackAnonConnection(UserInputService.InputChanged:Connect(function(input)
+            if draggingFloat and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                local delta = input.Position - dragStartPos
+                floatBtn.Position = UDim2.new(
+                    startGuiPos.X.Scale,
+                    startGuiPos.X.Offset + delta.X,
+                    startGuiPos.Y.Scale,
+                    startGuiPos.Y.Offset + delta.Y
+                )
+            end
+        end))
+
+        TrackAnonConnection(UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                if draggingFloat then
+                    local moved = (input.Position - dragStartPos).Magnitude
+                    draggingFloat = false
+                    if moved < 6 then
+                        mainFrame.Visible = not mainFrame.Visible
+                        Tween(floatBtn, TweenInfo.new(0.12), { Size = UDim2.fromOffset(48, 48) })
+                        task.delay(0.12, function()
+                            if floatBtn and floatBtn.Parent then
+                                Tween(floatBtn, TweenInfo.new(0.12), { Size = UDim2.fromOffset(54, 54) })
+                            end
+                        end)
+                    end
+                end
+            end
+        end))
+    end
+
+    -- Dragging Main Window via TopBar
+    do
+        local draggingWin = false
+        local winDragStart, winStartPos
+
+        TrackAnonConnection(topBar.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                draggingWin = true
+                winDragStart = input.Position
+                winStartPos = mainFrame.Position
+            end
+        end))
+
+        TrackAnonConnection(UserInputService.InputChanged:Connect(function(input)
+            if draggingWin and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                local delta = input.Position - winDragStart
+                mainFrame.Position = UDim2.new(
+                    winStartPos.X.Scale,
+                    winStartPos.X.Offset + delta.X,
+                    winStartPos.Y.Scale,
+                    winStartPos.Y.Offset + delta.Y
+                )
+                NaraHub.SavedPosition = mainFrame.Position
+            end
+        end))
+
+        TrackAnonConnection(UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                draggingWin = false
+            end
+        end))
+    end
+
+    -- Resizing Main Window from Bottom-Right with Min/Max Clamping
+    do
+        local resizing = false
+        local resStartMouse, resStartSize
+
+        TrackAnonConnection(resizeGrip.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                resizing = true
+                NaraHub.State.Maximized = false
+                NaraHub.State.Minimized = false
+                bodyFrame.Visible = true
+                resStartMouse = input.Position
+                resStartSize = Vector2.new(mainFrame.AbsoluteSize.X, mainFrame.AbsoluteSize.Y)
+            end
+        end))
+
+        TrackAnonConnection(UserInputService.InputChanged:Connect(function(input)
+            if resizing and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                local delta = input.Position - resStartMouse
+                local newW = math.clamp(resStartSize.X + delta.X, NaraHub.MinSize.X, NaraHub.MaxSize.X)
+                local newH = math.clamp(resStartSize.Y + delta.Y, NaraHub.MinSize.Y, NaraHub.MaxSize.Y)
+                mainFrame.Size = UDim2.fromOffset(newW, newH)
+                NaraHub.SavedSize = mainFrame.Size
+            end
+        end))
+
+        TrackAnonConnection(UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                resizing = false
+            end
+        end))
+    end
+
+    -- Tab Creation Helper
+    local function CreateTabPage(tabKey, tabTitle, orderIndex)
+        local tabBtn = Instance.new("TextButton")
+        tabBtn.Name = "TabBtn_" .. tabKey
+        tabBtn.Size = UDim2.new(1, 0, 0, 38)
+        tabBtn.BackgroundColor3 = Theme.Card
+        tabBtn.BorderSizePixel = 0
+        tabBtn.Font = Enum.Font.GothamBold
+        tabBtn.TextSize = 12
+        tabBtn.TextXAlignment = Enum.TextXAlignment.Left
+        tabBtn.TextColor3 = Theme.TextSecondary
+        tabBtn.Text = "  " .. tabTitle
+        tabBtn.LayoutOrder = orderIndex
+        tabBtn.AutoButtonColor = false
+        tabBtn.ZIndex = 33
+        tabBtn.Parent = sidebar
+        AddCorner(tabBtn, 8)
+
+        local page = Instance.new("ScrollingFrame")
+        page.Name = "Page_" .. tabKey
+        page.Size = UDim2.new(1, -12, 1, -12)
+        page.Position = UDim2.fromOffset(6, 6)
+        page.BackgroundTransparency = 1
+        page.BorderSizePixel = 0
+        page.ScrollBarThickness = 4
+        page.CanvasSize = UDim2.fromOffset(0, 0)
+        page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        page.Visible = false
+        page.ZIndex = 33
+        page.Parent = contentArea
+
+        local listLayout = Instance.new("UIListLayout")
+        listLayout.Padding = UDim.new(0, 8)
+        listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+        listLayout.Parent = page
+
+        local pad = Instance.new("UIPadding")
+        pad.PaddingTop = UDim.new(0, 4)
+        pad.PaddingBottom = UDim.new(0, 8)
+        pad.PaddingLeft = UDim.new(0, 4)
+        pad.PaddingRight = UDim.new(0, 4)
+        pad.Parent = page
+
+        NaraHub.UI.TabButtons[tabKey] = tabBtn
+        NaraHub.UI.TabPages[tabKey] = page
+
+        TrackAnonConnection(tabBtn.Activated:Connect(function()
+            NaraHub.SelectTab(tabKey)
+        end))
+
+        return page
+    end
+
+    function NaraHub.SelectTab(tabKey)
+        NaraHub.State.ActiveTab = tabKey
+        for key, page in pairs(NaraHub.UI.TabPages) do
+            local active = (key == tabKey)
+            page.Visible = active
+            local btn = NaraHub.UI.TabButtons[key]
+            if btn then
+                Tween(btn, TweenInfo.new(0.16), {
+                    BackgroundColor3 = active and Theme.PurpleDark or Theme.Card,
+                    TextColor3 = active and Theme.Cyan or Theme.TextSecondary
+                })
+            end
+        end
+    end
+
+    -- ========================================================================
+    -- POPULATE ALL 5 TABS
+    -- ========================================================================
+    local tabMain = CreateTabPage("MAIN", "MAIN", 1)
+    local tabCharacter = CreateTabPage("CHARACTER", "CHARACTER", 2)
+    local tabESP = CreateTabPage("ESP", "ESP", 3)
+    local tabKillShoot = CreateTabPage("KILL_SHOOT", "KILL / SHOOT", 4)
+    local tabTeleport = CreateTabPage("TELEPORT", "TELEPORT", 5)
+
+    -- TAB 1: MAIN
+    CreateActionButton(tabMain, "Auto Gun Collection", "วาร์ปเก็บปืนและกลับตำแหน่งเดิมอัตโนมัติ", "Collect", 1, function()
+        NaraHub.AutoGunCollection()
+    end)
+
+    CreateActionButton(tabMain, "ดีดฆาตกร", "ตรวจสอบและดำเนินการกับผู้เล่นที่เป็น Murderer", "Kick", 2, function()
+        NaraHub.KickMurderer()
+    end)
+
+    CreateActionButton(tabMain, "ดีดนายอำเภอ", "ตรวจสอบและดำเนินการกับผู้เล่นที่เป็น Sheriff", "Kick", 3, function()
+        NaraHub.KickSheriff()
+    end)
+
+    CreateToggleCard(tabMain, "Auto Coin Collection", "เก็บเหรียญในแมพอัตโนมัติ", NaraHub.State.AutoCoinEnabled, 4, function(state)
+        NaraHub.SetAutoCoin(state)
+    end)
+
+    CreateSliderCard(tabMain, "Coin Collection Speed", "ปรับความเร็วเก็บเหรียญ (1 - 40)", 1, 40, NaraHub.State.CoinSpeed, 5, function(val)
+        NaraHub.State.CoinSpeed = val
+    end)
+
+    CreateToggleCard(tabMain, "Anti-Fling", "ป้องกันการถูกผลักหรือกระเด็นผิดปกติ", NaraHub.State.AntiFlingEnabled, 6, function(state)
+        NaraHub.SetAntiFling(state)
+    end)
+
+    -- TAB 2: CHARACTER
+    CreateToggleCard(tabCharacter, "WalkSpeed 24", "ตั้งค่าความเร็วในการเดินเป็น 24", NaraHub.State.WalkSpeedEnabled, 1, function(state)
+        NaraHub.SetWalkSpeed24(state)
+    end)
+
+    CreateToggleCard(tabCharacter, "Infinity Jump", "กระโดดซ้ำได้ไม่จำกัดครั้ง", NaraHub.State.InfinityJumpEnabled, 2, function(state)
+        NaraHub.SetInfinityJump(state)
+    end)
+
+    CreateToggleCard(tabCharacter, "Noclip", "เดินทะลุสิ่งกีดขวางและกำแพง", NaraHub.State.NoclipEnabled, 3, function(state)
+        NaraHub.SetNoclip(state)
+    end)
+
+    CreateToggleCard(tabCharacter, "Invisible", "ซ่อนตัวละครฝั่งผู้เล่น (Client Visual)", NaraHub.State.InvisibleEnabled, 4, function(state)
+        NaraHub.SetInvisible(state)
+    end)
+
+    -- TAB 3: ESP
+    CreateToggleCard(tabESP, "Role ESP", "แสดงบทบาท: Murderer แดง / Sheriff ฟ้า / Innocent เขียว", NaraHub.State.RoleESPEnabled, 1, function(state)
+        NaraHub.SetRoleESP(state)
+    end)
+
+    CreateToggleCard(tabESP, "Role ESP 2D", "แสดงกรอบ 2D ตามตำแหน่งผู้เล่น", NaraHub.State.RoleESP2DEnabled, 2, function(state)
+        NaraHub.SetRoleESP2D(state)
+    end)
+
+    CreateToggleCard(tabESP, "Role ESP Tracer", "แสดงเส้นนำสายตาไปยังผู้เล่น", NaraHub.State.RoleESPTracerEnabled, 3, function(state)
+        NaraHub.SetRoleESPTracer(state)
+    end)
+
+    -- TAB 4: KILL / SHOOT
+    CreateToggleCard(tabKillShoot, "Lock Head / Auto Shoot", "ล็อกเป้าที่หัว Murderer และเปิดปุ่มยิงพิเศษบนมือถือ", NaraHub.State.LockHeadAutoShootEnabled, 1, function(state)
+        NaraHub.SetLockHeadAutoShoot(state)
+    end)
+
+    CreateActionButton(tabKillShoot, "Bring All / Kill", "รองรับเฉพาะส่วนที่ได้รับอนุญาตจาก Server Authority", "Run", 2, function()
+        NaraHub.BringAllKill()
+    end)
+
+    CreateActionButton(tabKillShoot, "Bring Sheriff / Kill", "รองรับเฉพาะส่วนที่ได้รับอนุญาตจาก Server Authority", "Run", 3, function()
+        NaraHub.BringSheriffKill()
+    end)
+
+    CreateActionButton(tabKillShoot, "Bring Nearest / Kill", "รองรับเฉพาะส่วนที่ได้รับอนุญาตจาก Server Authority", "Run", 4, function()
+        NaraHub.BringNearestKill()
+    end)
+
+    -- TAB 5: TELEPORT
+    do
+        local dropCard = Instance.new("Frame")
+        dropCard.Name = "PlayerDropdownCard"
+        dropCard.Size = UDim2.new(1, -8, 0, 178)
+        dropCard.BackgroundColor3 = Theme.Card
+        dropCard.BorderSizePixel = 0
+        dropCard.LayoutOrder = 1
+        dropCard.Parent = tabTeleport
+        AddCorner(dropCard, 10)
+        AddStroke(dropCard, Theme.Stroke, 1, 0.5)
+
+        local dTitle = Instance.new("TextLabel")
+        dTitle.Size = UDim2.new(1, -24, 0, 20)
+        dTitle.Position = UDim2.fromOffset(12, 8)
+        dTitle.BackgroundTransparency = 1
+        dTitle.Font = Enum.Font.GothamBold
+        dTitle.TextSize = 13
+        dTitle.TextXAlignment = Enum.TextXAlignment.Left
+        dTitle.TextColor3 = Theme.TextPrimary
+        dTitle.Text = "Teleport To Player (เลือกผู้เล่น)"
+        dTitle.Parent = dropCard
+
+        local selectedLabel = Instance.new("TextLabel")
+        selectedLabel.Size = UDim2.new(1, -124, 0, 26)
+        selectedLabel.Position = UDim2.fromOffset(12, 30)
+        selectedLabel.BackgroundColor3 = Theme.Panel
+        selectedLabel.BorderSizePixel = 0
+        selectedLabel.Font = Enum.Font.GothamMedium
+        selectedLabel.TextSize = 12
+        selectedLabel.TextColor3 = Theme.Cyan
+        selectedLabel.Text = "ยังไม่ได้เลือกผู้เล่น"
+        selectedLabel.Parent = dropCard
+        AddCorner(selectedLabel, 7)
+
+        local tpSelectedBtn = Instance.new("TextButton")
+        tpSelectedBtn.Size = UDim2.fromOffset(102, 26)
+        tpSelectedBtn.Position = UDim2.new(1, -114, 0, 30)
+        tpSelectedBtn.BackgroundColor3 = Theme.PurpleDark
+        tpSelectedBtn.BorderSizePixel = 0
+        tpSelectedBtn.Font = Enum.Font.GothamBold
+        tpSelectedBtn.TextSize = 12
+        tpSelectedBtn.TextColor3 = Theme.TextPrimary
+        tpSelectedBtn.Text = "Teleport"
+        tpSelectedBtn.Parent = dropCard
+        AddCorner(tpSelectedBtn, 7)
+        AddStroke(tpSelectedBtn, Theme.Cyan, 1, 0.3)
+
+        local listScroll = Instance.new("ScrollingFrame")
+        listScroll.Name = "PlayerListScroll"
+        listScroll.Size = UDim2.new(1, -24, 0, 104)
+        listScroll.Position = UDim2.fromOffset(12, 64)
+        listScroll.BackgroundColor3 = Theme.Panel
+        listScroll.BorderSizePixel = 0
+        listScroll.ScrollBarThickness = 3
+        listScroll.CanvasSize = UDim2.fromOffset(0, 0)
+        listScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        listScroll.Parent = dropCard
+        AddCorner(listScroll, 8)
+
+        local listLayout = Instance.new("UIListLayout")
+        listLayout.Padding = UDim.new(0, 4)
+        listLayout.SortOrder = Enum.SortOrder.Name
+        listLayout.Parent = listScroll
+
+        local function RefreshPlayerList()
+            if not listScroll or not listScroll.Parent then return end
+            for _, child in ipairs(listScroll:GetChildren()) do
+                if child:IsA("TextButton") then
+                    child:Destroy()
+                end
+            end
+
+            local foundSelected = false
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if plr ~= LocalPlayer then
+                    if NaraHub.State.SelectedPlayerName == plr.Name then
+                        foundSelected = true
+                    end
+                    local itemBtn = Instance.new("TextButton")
+                    itemBtn.Name = plr.Name
+                    itemBtn.Size = UDim2.new(1, -8, 0, 26)
+                    itemBtn.BackgroundColor3 = (NaraHub.State.SelectedPlayerName == plr.Name) and Theme.PurpleDark or Theme.Card
+                    itemBtn.BorderSizePixel = 0
+                    itemBtn.Font = Enum.Font.Gotham
+                    itemBtn.TextSize = 12
+                    itemBtn.TextXAlignment = Enum.TextXAlignment.Left
+                    itemBtn.TextColor3 = Theme.TextPrimary
+                    itemBtn.Text = "  " .. plr.Name .. " (" .. GetPlayerRole(plr) .. ")"
+                    itemBtn.Parent = listScroll
+                    AddCorner(itemBtn, 6)
+
+                    TrackAnonConnection(itemBtn.Activated:Connect(function()
+                        NaraHub.State.SelectedPlayerName = plr.Name
+                        selectedLabel.Text = plr.Name
+                        RefreshPlayerList()
+                    end))
+                end
+            end
+
+            if not foundSelected then
+                NaraHub.State.SelectedPlayerName = nil
+                selectedLabel.Text = "ยังไม่ได้เลือกผู้เล่น"
+            end
+        end
+
+        TrackAnonConnection(tpSelectedBtn.Activated:Connect(function()
+            if not NaraHub.State.SelectedPlayerName then
+                Notify("Teleport To Player", "กรุณาเลือกผู้เล่นจากรายการก่อน", Theme.Cyan)
+                return
+            end
+            local target = Players:FindFirstChild(NaraHub.State.SelectedPlayerName)
+            NaraHub.TeleportToPlayer(target)
+        end))
+
+        TrackConnection("PlayerAddedAutoList", Players.PlayerAdded:Connect(function()
+            RefreshPlayerList()
+        end))
+
+        TrackConnection("PlayerRemovingAutoList", Players.PlayerRemoving:Connect(function(plr)
+            ClearPlayerESP(plr.UserId)
+            if NaraHub.State.SelectedPlayerName == plr.Name then
+                NaraHub.State.SelectedPlayerName = nil
+                selectedLabel.Text = "ยังไม่ได้เลือกผู้เล่น"
+            end
+            RefreshPlayerList()
+        end))
+
+        RefreshPlayerList()
+    end
+
+    CreateActionButton(tabTeleport, "Teleport To Murderer", "วาร์ปไปยังผู้เล่นที่เป็น Murderer", "TP Murderer", 2, function()
+        NaraHub.TeleportToMurderer()
+    end)
+
+    CreateActionButton(tabTeleport, "Teleport To Sheriff", "วาร์ปไปยังผู้เล่นที่เป็น Sheriff", "TP Sheriff", 3, function()
+        NaraHub.TeleportToSheriff()
+    end)
+
+    CreateMobileShootButton()
+    NaraHub.SelectTab(NaraHub.State.ActiveTab)
+end
+
+-- ============================================================================
+-- INITIALIZATION & RESPAWN LIFECYCLE
+-- ============================================================================
+local function InitializeNaraHub()
+    DestroyExistingHub()
+    ClearAllConnections()
+
+    local parentGui = GetParentGuiContainer()
+    if not parentGui then
+        warn("[NARA HUB] ไม่พบ PlayerGui หรือ CoreGui")
+        return
+    end
+
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "NaraHub_MM2_Gui"
+    screenGui.ResetOnSpawn = false
+    screenGui.IgnoreGuiInset = true
+    screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    screenGui.Parent = parentGui
+
+    NaraHub.UI.ScreenGui = screenGui
+
+    TrackConnection("CharacterRespawnConn", LocalPlayer.CharacterAdded:Connect(function()
+        task.wait(0.25)
+        ApplyCharacterStates()
+        if NaraHub.State.LockHeadAutoShootEnabled then
+            CreateMobileShootButton()
+            if NaraHub.UI.MobileShootButton then
+                NaraHub.UI.MobileShootButton.Visible = true
+            end
+        end
+    end))
+
+    RunLoadingScreen(screenGui, function()
+        BuildMainUI(screenGui)
+    end)
+end
+
+InitializeNaraHub()
